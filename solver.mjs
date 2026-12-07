@@ -1,4 +1,6 @@
 // Two-phase Rubik's Cube solver with length optimisation, written from scratch.
+// Views over whole-cube rotations and a (twist, flip) pruning table sharpen
+// the length search beyond the plain two-phase method.
 //
 // Design notes:
 //  - The cube's geometry is derived from 3D coordinates at start-up: every
@@ -14,8 +16,14 @@
 //  - The search is budgeted by node counters, never by the clock, so two
 //    runs of the program on the same input produce byte-identical output.
 //  - After a first solution is found, the solver keeps lowering a target
-//    length and re-searches, across the cube and its inverse, and returns
-//    the shortest verified solution it found within its work budget.
+//    length and re-searches, and returns the shortest verified solution it
+//    found within its work budget. The whole search runs under several
+//    views of the cube: the cube and its inverse, each also conjugated by
+//    whole-cube rotations that hand phase 1 a different axis, since the
+//    two-phase split depends on which pair of faces plays the U/D role.
+//  - A third phase-1 pruning table, bred over the (twist, flip) coordinate
+//    pair, joins the two classic (twist, slice) and (flip, slice) tables;
+//    the search prunes on the maximum of all three lower bounds.
 
 // ---------------------------------------------------------------------------
 // Facelet geometry
@@ -219,6 +227,71 @@ export function isSolvedCube(c) {
 }
 
 // ---------------------------------------------------------------------------
+// Whole-cube rotations (extra phase-1 axes)
+// ---------------------------------------------------------------------------
+//
+// The two-phase search is tied to one axis: the U/D pair whose orientation
+// phase 1 fixes. Rotating the whole cube moves another pair of faces into
+// that role, and the decomposition changes completely, so the same solver
+// run under a rotated view often finds a shorter total. A rotation acts on
+// states by conjugation; a solution of the rotated state maps back by
+// renaming each move with the same conjugation.
+
+function frameKey(fr) {
+  return (fr[0] + 1) * 9 + (fr[1] + 1) * 3 + (fr[2] + 1) + 27 * ((fr[3] + 1) * 9 + (fr[4] + 1) * 3 + (fr[5] + 1));
+}
+
+function rotationPerm(rot) {
+  const byKey = new Map();
+  const frames = [];
+  for (let i = 0; i < 54; i++) {
+    const fr = faceletFrame(i);
+    frames.push(fr);
+    byKey.set(frameKey(fr), i);
+  }
+  const perm = new Array(54);
+  for (let i = 0; i < 54; i++) {
+    const [x, y, z, nx, ny, nz] = frames[i];
+    const p = rot(x, y, z);
+    const n = rot(nx, ny, nz);
+    perm[i] = byKey.get(frameKey([p[0], p[1], p[2], n[0], n[1], n[2]]));
+  }
+  return perm;
+}
+
+function permuteFacelets(s, perm) {
+  const next = new Array(54);
+  for (let i = 0; i < 54; i++) next[perm[i]] = s[i];
+  return next.join('');
+}
+
+function cubeKey(c) {
+  return c.cp.join(',') + ';' + c.co.join(',') + ';' + c.ep.join(',') + ';' + c.eo.join(',');
+}
+
+const MOVE_INDEX = new Map(MOVE_CUBES.map((c, i) => [cubeKey(c), i]));
+
+function buildRotation(rot) {
+  const R = parseFacelets(permuteFacelets(SOLVED_FACELETS, rotationPerm(rot)));
+  const Rinv = invertCube(R);
+  const s1 = cloneCube(IDENTITY_CUBE), s2 = cloneCube(IDENTITY_CUBE);
+  const byR = new Array(18), byRinv = new Array(18);
+  for (let m = 0; m < 18; m++) {
+    byR[m] = MOVE_INDEX.get(cubeKey(applyCubie(applyCubie(R, MOVE_CUBES[m], s1), Rinv, s2)));
+    byRinv[m] = MOVE_INDEX.get(cubeKey(applyCubie(applyCubie(Rinv, MOVE_CUBES[m], s1), R, s2)));
+  }
+  return { R, Rinv, byR, byRinv };
+}
+
+export const ROT_Z = buildRotation((x, y, z) => [-y, x, z]);
+export const ROT_X = buildRotation((x, y, z) => [x, -z, y]);
+
+export function conjugateCube(c, rot) {
+  const s1 = cloneCube(IDENTITY_CUBE), s2 = cloneCube(IDENTITY_CUBE);
+  return cloneCube(applyCubie(applyCubie(rot.Rinv, c, s1), rot.R, s2));
+}
+
+// ---------------------------------------------------------------------------
 // Coordinates
 // ---------------------------------------------------------------------------
 
@@ -363,6 +436,29 @@ function bfsPairs(aSize, bSize, startA, startB, moves, stepA, stepB) {
   return dist;
 }
 
+// Specialised BFS for the (twist, flip) pruning table: 2187 x 2048 cells is
+// the largest table bred at start-up, so it gets a tight loop instead of the
+// generic pair-walker's closures.
+function bfsTwistFlip(twistMove, flipMove) {
+  const dist = new Uint8Array(2187 * 2048).fill(255);
+  const queue = new Int32Array(2187 * 2048);
+  let head = 0, tail = 0;
+  dist[0] = 0;
+  queue[tail++] = 0;
+  while (head < tail) {
+    const cur = queue[head++];
+    const a = (cur / 2048) | 0;
+    const b = cur - a * 2048;
+    const d = dist[cur] + 1;
+    const aRow = a * 18, bRow = b * 18;
+    for (let m = 0; m < 18; m++) {
+      const idx = twistMove[aRow + m] * 2048 + flipMove[bRow + m];
+      if (dist[idx] === 255) { dist[idx] = d; queue[tail++] = idx; }
+    }
+  }
+  return dist;
+}
+
 export function initTables() {
   if (T) return T;
   const allMoves = Array.from({ length: 18 }, (_, i) => i);
@@ -377,12 +473,13 @@ export function initTables() {
     (a, m) => twistMove[a * 18 + m], (b, m) => sliceMove[b * 18 + m]);
   const prune1Flip = bfsPairs(2048, 495, 0, SLICE_HOME, allMoves,
     (a, m) => flipMove[a * 18 + m], (b, m) => sliceMove[b * 18 + m]);
+  const prune1TF = bfsTwistFlip(twistMove, flipMove);
   const prune2Cp = bfsPairs(40320, 24, 0, 0, G1_MOVES,
     (a, m) => cpMove[a * 18 + m], (b, m) => spMove[b * 18 + m]);
   const prune2Ep = bfsPairs(40320, 24, 0, 0, G1_MOVES,
     (a, m) => epMove[a * 18 + m], (b, m) => spMove[b * 18 + m]);
 
-  T = { twistMove, flipMove, sliceMove, cpMove, epMove, spMove, prune1Twist, prune1Flip, prune2Cp, prune2Ep };
+  T = { twistMove, flipMove, sliceMove, cpMove, epMove, spMove, prune1Twist, prune1Flip, prune1TF, prune2Cp, prune2Ep };
   return T;
 }
 
@@ -464,7 +561,8 @@ function phase1Enumerate(cube, d1, ctx, onEndpoint) {
     }
     const h1 = T.prune1Twist[tw * 495 + sl];
     const h2 = T.prune1Flip[fl * 495 + sl];
-    if ((h1 > h2 ? h1 : h2) > depth) return;
+    const h3 = T.prune1TF[tw * 2048 + fl];
+    if ((h1 > h2 ? (h1 > h3 ? h1 : h3) : (h2 > h3 ? h2 : h3)) > depth) return;
     for (let m = 0; m < 18; m++) {
       const f = faceOf(m);
       if (f === lastFace) continue;
@@ -485,7 +583,7 @@ function phase1Enumerate(cube, d1, ctx, onEndpoint) {
 function solveView(cube, budget) {
   const ctx = { nodes: budget, endpointCap: 50000, stop: false };
   const t0 = twistCoord(cube.co), f0 = flipCoord(cube.eo), s0 = sliceCoord(cube.ep);
-  const h1 = Math.max(T.prune1Twist[t0 * 495 + s0], T.prune1Flip[f0 * 495 + s0]);
+  const h1 = Math.max(T.prune1Twist[t0 * 495 + s0], T.prune1Flip[f0 * 495 + s0], T.prune1TF[t0 * 2048 + f0]);
   let best = null;
 
   // Phase A: a first complete solution.
@@ -567,7 +665,7 @@ function verifySolution(cube, moves) {
   return isSolvedCube(applyMoves(cube, moves));
 }
 
-const VIEW_BUDGET = 12000000;
+const VIEW_BUDGET = 3000000;
 
 // Solve a facelet string; returns an array of move indices (HTM), verified.
 export function solveFacelets(facelets, budgetPerView = VIEW_BUDGET) {
@@ -575,12 +673,23 @@ export function solveFacelets(facelets, budgetPerView = VIEW_BUDGET) {
   const cube = parseFacelets(facelets);
   if (isSolvedCube(cube)) return [];
   let best = null;
-  for (const view of [cube, invertCube(cube)]) {
-    const sol = solveView(view, budgetPerView);
-    if (!sol) continue;
-    const mapped = view === cube ? sol : invertMoves(sol);
-    const merged = mergeMoves(mapped);
+  const consider = (moves) => {
+    if (!moves) return;
+    const merged = mergeMoves(moves);
     if (verifySolution(cube, merged) && (!best || merged.length < best.length)) best = merged;
+  };
+  // Views: the cube and its inverse, under each whole-cube rotation that
+  // hands phase 1 a different axis (identity, ROT_Z, ROT_X).
+  for (const rot of [null, ROT_Z, ROT_X]) {
+    const view = rot ? conjugateCube(cube, rot) : cube;
+    for (const inv of [false, true]) {
+      const sol = solveView(inv ? invertCube(view) : view, budgetPerView);
+      if (!sol) continue;
+      let mapped = inv ? invertMoves(sol) : sol;
+      if (rot) mapped = mapped.map((m) => rot.byR[m]);
+      consider(mapped);
+    }
+    if (best && best.length <= 15) break;
   }
   return best;
 }
@@ -589,4 +698,5 @@ export const MOVE_NAMES = Array.from({ length: 18 }, (_, m) => FACE_NAMES[faceOf
 export function movesToString(moves) {
   return moves.map((m) => MOVE_NAMES[m]).join(' ');
 }
+
 
