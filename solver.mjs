@@ -483,7 +483,7 @@ function phase1Enumerate(cube, d1, ctx, onEndpoint) {
 // Solve one view of the cube within a node budget; returns the shortest
 // verified move list found, or null.
 function solveView(cube, budget) {
-  const ctx = { nodes: budget, endpointCap: 2500, stop: false };
+  const ctx = { nodes: budget, endpointCap: 50000, stop: false };
   const t0 = twistCoord(cube.co), f0 = flipCoord(cube.eo), s0 = sliceCoord(cube.ep);
   const h1 = Math.max(T.prune1Twist[t0 * 495 + s0], T.prune1Flip[f0 * 495 + s0]);
   let best = null;
@@ -492,7 +492,7 @@ function solveView(cube, budget) {
   for (let d1 = h1; d1 <= 16 && !best && ctx.nodes > 0; d1++) {
     ctx.stop = false;
     phase1Enumerate(cube, d1, ctx, (p1, end) => {
-      const cap = Math.min(150000, ctx.nodes);
+      const cap = Math.min(1000000, ctx.nodes);
       const r = phase2Solve(end, 26 - d1, p1.length ? faceOf(p1[p1.length - 1]) : -1, cap);
       if (r) ctx.nodes -= r.used;
       if (r) { best = p1.concat(r.moves); return true; }
@@ -506,14 +506,14 @@ function solveView(cube, budget) {
   while (ctx.nodes > 0 && target >= h1) {
     let improved = false;
     const d1Lo = Math.max(h1, target - 20);
-    const d1Hi = Math.min(target, h1 + 8);
+    const d1Hi = Math.min(target, h1 + 12);
     for (let d1 = d1Lo; d1 <= d1Hi && !improved && ctx.nodes > 0; d1++) {
       ctx.stop = false;
       phase1Enumerate(cube, d1, ctx, (p1, end) => {
         const rem = target - d1;
         const [cpC, epC, spC] = phase2Coords(end);
         if (phase2Heuristic(cpC, epC, spC) > rem) return false;
-        const cap = Math.min(250000, ctx.nodes);
+        const cap = Math.min(2000000, ctx.nodes);
         const r = phase2Solve(end, rem, p1.length ? faceOf(p1[p1.length - 1]) : -1, cap);
         if (r) ctx.nodes -= r.used;
         if (r) { best = p1.concat(r.moves); improved = true; return true; }
@@ -567,7 +567,7 @@ function verifySolution(cube, moves) {
   return isSolvedCube(applyMoves(cube, moves));
 }
 
-const VIEW_BUDGET = 1200000;
+const VIEW_BUDGET = 12000000;
 
 // Solve a facelet string; returns an array of move indices (HTM), verified.
 export function solveFacelets(facelets, budgetPerView = VIEW_BUDGET) {
